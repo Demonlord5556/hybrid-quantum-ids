@@ -1,4 +1,5 @@
 import os
+import gc
 import io
 import time
 import wave
@@ -206,7 +207,7 @@ def load_datasets():
 
 @st.cache_resource
 def train_stage2_and_full_guard():
-    """Train Stage 2 multi-class classifier + 41-feature binary guard for Hybrid Fusion mode."""
+    """Train Stage 2 multi-class classifier + 41-feature binary guard within Streamlit's 1GB RAM limit."""
     df_train = pd.read_csv("data/KDDTrain+.txt", names=NSL_KDD_COLUMNS)
     df_train["label_clean"] = df_train["label"].astype(str).str.strip().str.lower()
     df_train["category"] = df_train["label_clean"].map(lambda x: ATTACK_CATEGORY_MAP.get(x, "Unknown"))
@@ -215,33 +216,35 @@ def train_stage2_and_full_guard():
     num_cols = [c for c in FEATURE_COLS if c not in CAT_COLS]
 
     # Full 41-feature binary detector (catches zero-day attacks lost in 4-qubit PCA compression)
-    norm_sub = df_train[df_train["category"] == "Normal"].sample(n=8000, random_state=42)
+    norm_sub = df_train[df_train["category"] == "Normal"].sample(n=6000, random_state=42)
     atk_parts = []
     for cat in ["DoS", "Probe", "R2L", "U2R"]:
         sub = df_train[df_train["category"] == cat]
-        atk_parts.append(sub.sample(n=min(len(sub), 3000), random_state=42))
+        atk_parts.append(sub.sample(n=min(len(sub), 2500), random_state=42))
     df_bin = pd.concat([norm_sub] + atk_parts, ignore_index=True)
 
     X_cat_bin = enc.fit_transform(df_bin[CAT_COLS])
-    X_all_bin = np.hstack([df_bin[num_cols].values, X_cat_bin])
+    X_all_bin = np.hstack([df_bin[num_cols].values, X_cat_bin]).astype(np.float32)
     y_all_bin = (df_bin["category"] != "Normal").astype(int).values
 
     full_guard_clf = RandomForestClassifier(
-        n_estimators=60, max_depth=16, class_weight="balanced", random_state=42, n_jobs=-1
+        n_estimators=50, max_depth=14, class_weight="balanced", random_state=42, n_jobs=1
     )
     full_guard_clf.fit(X_all_bin, y_all_bin)
 
     # Stage 2 4-Class Threat Classifier (DoS / Probe / R2L / U2R)
     df_attacks = pd.concat(atk_parts, ignore_index=True)
     X_cat_s2 = enc.transform(df_attacks[CAT_COLS])
-    X_all_s2 = np.hstack([df_attacks[num_cols].values, X_cat_s2])
+    X_all_s2 = np.hstack([df_attacks[num_cols].values, X_cat_s2]).astype(np.float32)
     y_all_s2 = df_attacks["category"].values
 
     stage2_clf = RandomForestClassifier(
-        n_estimators=60, max_depth=14, class_weight="balanced", random_state=42, n_jobs=-1
+        n_estimators=50, max_depth=14, class_weight="balanced", random_state=42, n_jobs=1
     )
     stage2_clf.fit(X_all_s2, y_all_s2)
 
+    del df_train, df_bin, df_attacks, X_all_bin, X_all_s2
+    gc.collect()
     return stage2_clf, full_guard_clf, enc, num_cols
 
 
@@ -327,7 +330,7 @@ def predict_batch_stage1(indices: list[int], engine_name: str) -> tuple[list[int
             sub_df = df_test.iloc[uncached_indices]
             x_cat = stage2_enc.transform(sub_df[CAT_COLS])
             x_num = sub_df[stage2_num_cols].values
-            x_full = np.hstack([x_num, x_cat])
+            x_full = np.hstack([x_num, x_cat]).astype(np.float32)
             guard_probs = full_guard_clf.predict_proba(x_full)[:, 1]
             # Flag as attack if either the 4-qubit QSVM OR the 41-feature guard detects an intrusion
             final_batch = ((q_preds == 1) | (guard_probs >= 0.40)).astype(int)
@@ -355,7 +358,7 @@ def record_inspections(indices: list[int], engine_name: str) -> int:
         if pred_binary == 1:
             x_cat = stage2_enc.transform(pd.DataFrame([row[CAT_COLS]]))
             x_num = row[stage2_num_cols].values.reshape(1, -1)
-            probs = stage2_clf.predict_proba(np.hstack([x_num, x_cat]))[0]
+            probs = stage2_clf.predict_proba(np.hstack([x_num, x_cat]).astype(np.float32))[0]
             best_i = int(np.argmax(probs))
             pred_category = stage2_clf.classes_[best_i]
             stage2_conf = float(probs[best_i] * 100.0)
