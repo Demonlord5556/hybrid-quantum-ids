@@ -1,0 +1,11 @@
+Experiment,Config,Noise (%),Circuit Depth,CX Gates,Accuracy (%),Ideal (0%),NISQ (5% Noise)
+Noise Robustness,"reps=2, linear",0.0,23,12,84.0,,
+Noise Robustness,"reps=2, linear",1.0,23,12,84.0,,
+Noise Robustness,"reps=2, linear",2.0,23,12,82.0,,
+Noise Robustness,"reps=2, linear",5.0,23,12,80.0,,
+Noise Robustness,"reps=2, linear",10.0,23,12,74.0,,
+Noise Robustness,"reps=2, linear",15.0,23,12,58.0,,
+Ablation,"reps=1, linear",,13,6,,86.0,82.0
+Ablation,"reps=2, linear (Baseline)",,23,12,,84.0,80.0
+Ablation,"reps=2, full",,35,24,,82.0,56.0
+Ablation,"reps=3, linear",,33,18,,88.0,76.0
