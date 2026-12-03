@@ -130,8 +130,54 @@ def trigger_audio_alarm():
 
 
 # ---------------------------------------------------------
-# Lazy VQC Loader (Only loads if user selects VQC in dropdown)
+# Low-RAM QSVM Quantum Kernel Evaluator & Lazy VQC Loader
 # ---------------------------------------------------------
+@st.cache_resource
+def build_qsvm_statevector_cache(_qsvc):
+    """Precompute 4-qubit ZZFeatureMap statevectors for support vectors only (<100 KB RAM)."""
+    try:
+        from qiskit.quantum_info import Statevector
+
+        qk = getattr(_qsvc, "quantum_kernel", None) or getattr(_qsvc, "_quantum_kernel", None)
+        fm = getattr(qk, "feature_map", None)
+        fit_X = getattr(_qsvc, "_fit_X", None)
+        support_idx = getattr(_qsvc, "support_", None)
+
+        if fm is None or fit_X is None or support_idx is None:
+            return None
+
+        sv_vectors = fit_X[support_idx]
+        sv_states = np.array(
+            [Statevector.from_instruction(fm.assign_parameters(x.tolist())).data for x in sv_vectors],
+            dtype=np.complex128,
+        )
+        gc.collect()
+        return fm, sv_states
+    except Exception:
+        return None
+
+
+def predict_qsvm_low_ram(qsvc, X_batch: np.ndarray) -> np.ndarray:
+    """Evaluate exact 4-qubit quantum fidelity kernel without batch-circuit RAM spikes."""
+    cache = build_qsvm_statevector_cache(qsvc)
+    if cache is not None:
+        from qiskit.quantum_info import Statevector
+
+        fm, sv_states = cache
+        batch_states = np.array(
+            [Statevector.from_instruction(fm.assign_parameters(x.tolist())).data for x in X_batch],
+            dtype=np.complex128,
+        )
+        kernel_sub = np.abs(batch_states @ sv_states.conj().T) ** 2
+        decisions = kernel_sub @ qsvc.dual_coef_[0] + qsvc.intercept_[0]
+        return np.array([qsvc.classes_[int(d > 0)] for d in decisions], dtype=int)
+
+    qk = getattr(qsvc, "quantum_kernel", None) or getattr(qsvc, "_quantum_kernel", None)
+    if qk is not None and hasattr(qk, "max_circuits_per_job"):
+        qk.max_circuits_per_job = 16
+    return np.asarray(qsvc.predict(X_batch))
+
+
 @st.cache_resource
 def get_vqc_model(weights_path: str = "models/vqc_weights.npy", dill_path: str = "models/vqc_model.model"):
     """Load trained 4-qubit VQC only on demand to save startup RAM."""
@@ -182,13 +228,15 @@ def load_stage1_models():
     for name, path in candidates.items():
         if os.path.exists(path):
             models[name] = joblib.load(path)
+    if "Quantum SVM (Hybrid)" in models:
+        build_qsvm_statevector_cache(models["Quantum SVM (Hybrid)"])
     gc.collect()
     return models
 
 
 @st.cache_resource
 def load_datasets():
-    """Use cache_resource so Streamlit never deep-copies the dataset on button clicks."""
+    """Share a single read-only dataset instance across sessions to prevent copy spikes."""
     df_test = pd.read_csv("data/KDDTest+.txt", names=NSL_KDD_COLUMNS)
     df_test["label_clean"] = df_test["label"].astype(str).str.strip().str.lower()
     df_test["category"] = df_test["label_clean"].map(lambda x: ATTACK_CATEGORY_MAP.get(x, "Unknown"))
@@ -215,7 +263,9 @@ def train_stage2_and_full_guard():
     enc = OrdinalEncoder(handle_unknown="use_encoded_value", unknown_value=-1)
     num_cols = [c for c in FEATURE_COLS if c not in CAT_COLS]
 
-    norm_sub = df_train[df_train["category"] == "Normal"].sample(n=min(3500, (df_train["category"] == "Normal").sum()), random_state=42)
+    norm_sub = df_train[df_train["category"] == "Normal"].sample(
+        n=min(3500, (df_train["category"] == "Normal").sum()), random_state=42
+    )
     atk_parts = []
     for cat in ["DoS", "Probe", "R2L", "U2R"]:
         sub = df_train[df_train["category"] == cat]
@@ -301,7 +351,7 @@ def get_4d_vectors(indices: list[int]) -> np.ndarray:
 
 
 def predict_batch_stage1(indices: list[int], engine_name: str) -> tuple[list[int], float]:
-    """Run fast cached or vectorized batch prediction and immediately release quantum buffers."""
+    """Run fast cached or low-RAM quantum/classical batch prediction for Stage 1."""
     t0 = time.perf_counter()
     preds = [None] * len(indices)
     uncached_positions = []
@@ -320,8 +370,13 @@ def predict_batch_stage1(indices: list[int], engine_name: str) -> tuple[list[int
         base_model_name = "Quantum SVM (Hybrid)" if is_fusion else engine_name
         X_batch = get_4d_vectors(uncached_indices)
 
-        model_obj = get_vqc_model() if base_model_name == "VQC (Pure Quantum)" else stage1_models[base_model_name]
-        raw_preds = np.asarray(model_obj.predict(X_batch))
+        if base_model_name == "Quantum SVM (Hybrid)":
+            raw_preds = predict_qsvm_low_ram(stage1_models[base_model_name], X_batch)
+        elif base_model_name == "VQC (Pure Quantum)":
+            raw_preds = np.asarray(get_vqc_model().predict(X_batch))
+        else:
+            raw_preds = np.asarray(stage1_models[base_model_name].predict(X_batch))
+
         if raw_preds.ndim == 2 and raw_preds.shape[1] > 1:
             q_preds = np.argmax(raw_preds, axis=1).astype(int)
         else:
