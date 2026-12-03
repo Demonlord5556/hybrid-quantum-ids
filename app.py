@@ -130,10 +130,11 @@ def trigger_audio_alarm():
 
 
 # ---------------------------------------------------------
-# VQC Loader (Reconstructs 4-Qubit VQC from Saved Weights)
+# Lazy VQC Loader (Only loads if user selects VQC in dropdown)
 # ---------------------------------------------------------
-def load_vqc_model(weights_path: str = "models/vqc_weights.npy", dill_path: str = "models/vqc_model.model"):
-    """Load trained 4-qubit VQC and properly bind saved weights to internal parameters."""
+@st.cache_resource
+def get_vqc_model(weights_path: str = "models/vqc_weights.npy", dill_path: str = "models/vqc_model.model"):
+    """Load trained 4-qubit VQC only on demand to save startup RAM."""
     try:
         from qiskit.circuit.library import ZZFeatureMap, RealAmplitudes
         from qiskit.primitives import StatevectorSampler
@@ -154,6 +155,7 @@ def load_vqc_model(weights_path: str = "models/vqc_weights.npy", dill_path: str 
             vqc._fit_result.x = weights
             if hasattr(vqc, "_weights"):
                 vqc._weights = weights
+            gc.collect()
             return vqc
 
         if os.path.exists(dill_path):
@@ -180,21 +182,18 @@ def load_stage1_models():
     for name, path in candidates.items():
         if os.path.exists(path):
             models[name] = joblib.load(path)
-
-    vqc_model = load_vqc_model()
-    if vqc_model is not None:
-        models["VQC (Pure Quantum)"] = vqc_model
-
+    gc.collect()
     return models
 
 
-@st.cache_data
+@st.cache_resource
 def load_datasets():
+    """Use cache_resource so Streamlit never deep-copies the dataset on button clicks."""
     df_test = pd.read_csv("data/KDDTest+.txt", names=NSL_KDD_COLUMNS)
     df_test["label_clean"] = df_test["label"].astype(str).str.strip().str.lower()
     df_test["category"] = df_test["label_clean"].map(lambda x: ATTACK_CATEGORY_MAP.get(x, "Unknown"))
 
-    X_test_proc = np.load("data/processed/X_test.npy")
+    X_test_proc = np.load("data/processed/X_test.npy").astype(np.float32)
     y_test_proc = np.load("data/processed/y_test.npy")
 
     raw_binary = (df_test["label_clean"] != "normal").astype(int).values
@@ -202,25 +201,26 @@ def load_datasets():
         len(df_test) == len(X_test_proc)
         and np.array_equal(raw_binary[:min(100, len(y_test_proc))], y_test_proc[:min(100, len(y_test_proc))])
     )
+    gc.collect()
     return df_test, X_test_proc, y_test_proc, is_aligned
 
 
 @st.cache_resource
 def train_stage2_and_full_guard():
-    """Ultra-lightweight Stage 2 + 41-feature guard (<50 MB RAM footprint for Streamlit Cloud)."""
-    df_train = pd.read_csv("data/KDDTrain+.txt", names=NSL_KDD_COLUMNS)
+    """Ultra-lightweight Stage 2 + 41-feature guard (<35 MB RAM footprint)."""
+    df_train = pd.read_csv("data/KDDTrain+.txt", names=NSL_KDD_COLUMNS, nrows=35000)
     df_train["label_clean"] = df_train["label"].astype(str).str.strip().str.lower()
     df_train["category"] = df_train["label_clean"].map(lambda x: ATTACK_CATEGORY_MAP.get(x, "Unknown"))
 
     enc = OrdinalEncoder(handle_unknown="use_encoded_value", unknown_value=-1)
     num_cols = [c for c in FEATURE_COLS if c not in CAT_COLS]
 
-    # Full 41-feature binary detector (catches zero-day attacks lost in 4-qubit PCA compression)
-    norm_sub = df_train[df_train["category"] == "Normal"].sample(n=4000, random_state=42)
+    norm_sub = df_train[df_train["category"] == "Normal"].sample(n=min(3500, (df_train["category"] == "Normal").sum()), random_state=42)
     atk_parts = []
     for cat in ["DoS", "Probe", "R2L", "U2R"]:
         sub = df_train[df_train["category"] == cat]
-        atk_parts.append(sub.sample(n=min(len(sub), 1500), random_state=42))
+        if len(sub) > 0:
+            atk_parts.append(sub.sample(n=min(len(sub), 1200), random_state=42))
     df_bin = pd.concat([norm_sub] + atk_parts, ignore_index=True)
 
     X_cat_bin = enc.fit_transform(df_bin[CAT_COLS])
@@ -228,18 +228,17 @@ def train_stage2_and_full_guard():
     y_all_bin = (df_bin["category"] != "Normal").astype(int).values
 
     full_guard_clf = RandomForestClassifier(
-        n_estimators=25, max_depth=10, min_samples_leaf=4, class_weight="balanced", random_state=42, n_jobs=1
+        n_estimators=20, max_depth=10, min_samples_leaf=4, class_weight="balanced", random_state=42, n_jobs=1
     )
     full_guard_clf.fit(X_all_bin, y_all_bin)
 
-    # Stage 2 4-Class Threat Classifier (DoS / Probe / R2L / U2R)
     df_attacks = pd.concat(atk_parts, ignore_index=True)
     X_cat_s2 = enc.transform(df_attacks[CAT_COLS])
     X_all_s2 = np.hstack([df_attacks[num_cols].values, X_cat_s2]).astype(np.float32)
     y_all_s2 = df_attacks["category"].values
 
     stage2_clf = RandomForestClassifier(
-        n_estimators=25, max_depth=10, min_samples_leaf=4, class_weight="balanced", random_state=42, n_jobs=1
+        n_estimators=20, max_depth=10, min_samples_leaf=4, class_weight="balanced", random_state=42, n_jobs=1
     )
     stage2_clf.fit(X_all_s2, y_all_s2)
 
@@ -298,11 +297,11 @@ def get_4d_vectors(indices: list[int]) -> np.ndarray:
             matching = np.where(y_test_proc == true_binary)[0]
             pick = matching[idx % len(matching)]
             vecs.append(X_test_proc[pick])
-    return np.asarray(vecs)
+    return np.asarray(vecs, dtype=np.float64)
 
 
 def predict_batch_stage1(indices: list[int], engine_name: str) -> tuple[list[int], float]:
-    """Run fast cached or vectorized batch prediction for Stage 1."""
+    """Run fast cached or vectorized batch prediction and immediately release quantum buffers."""
     t0 = time.perf_counter()
     preds = [None] * len(indices)
     uncached_positions = []
@@ -321,7 +320,8 @@ def predict_batch_stage1(indices: list[int], engine_name: str) -> tuple[list[int
         base_model_name = "Quantum SVM (Hybrid)" if is_fusion else engine_name
         X_batch = get_4d_vectors(uncached_indices)
 
-        raw_preds = np.asarray(stage1_models[base_model_name].predict(X_batch))
+        model_obj = get_vqc_model() if base_model_name == "VQC (Pure Quantum)" else stage1_models[base_model_name]
+        raw_preds = np.asarray(model_obj.predict(X_batch))
         if raw_preds.ndim == 2 and raw_preds.shape[1] > 1:
             q_preds = np.argmax(raw_preds, axis=1).astype(int)
         else:
@@ -333,7 +333,6 @@ def predict_batch_stage1(indices: list[int], engine_name: str) -> tuple[list[int
             x_num = sub_df[stage2_num_cols].values
             x_full = np.hstack([x_num, x_cat]).astype(np.float32)
             guard_probs = full_guard_clf.predict_proba(x_full)[:, 1]
-            # Flag as attack if either the 4-qubit QSVM OR the 41-feature guard detects an intrusion
             final_batch = ((q_preds == 1) | (guard_probs >= 0.40)).astype(int)
         else:
             final_batch = q_preds
@@ -341,6 +340,8 @@ def predict_batch_stage1(indices: list[int], engine_name: str) -> tuple[list[int
         for pos, idx, val in zip(uncached_positions, uncached_indices, final_batch):
             preds[pos] = int(val)
             st.session_state.pred_cache[(engine_name, idx)] = int(val)
+
+        gc.collect()
 
     total_ms = (time.perf_counter() - t0) * 1000.0
     per_pkt_ms = total_ms / max(1, len(indices))
@@ -396,6 +397,8 @@ def record_inspections(indices: list[int], engine_name: str) -> int:
 # ---------------------------------------------------------
 # Sidebar Controls
 # ---------------------------------------------------------
+has_vqc = os.path.exists("models/vqc_weights.npy") or os.path.exists("models/vqc_model.model")
+
 with st.sidebar:
     st.title("🛡️ Quantum SOC Control")
     st.caption("Two-Stage Hybrid Quantum-Classical IDS")
@@ -405,6 +408,8 @@ with st.sidebar:
     if "Quantum SVM (Hybrid)" in stage1_models:
         engine_options.append("Hybrid Fusion (QSVM + 41-Feature RF)")
     engine_options.extend(list(stage1_models.keys()))
+    if has_vqc:
+        engine_options.append("VQC (Pure Quantum)")
 
     selected_model = st.selectbox("Stage 1 Detection Engine", engine_options, index=0)
 
@@ -414,13 +419,14 @@ with st.sidebar:
 
     st.divider()
     st.markdown("**Loaded Pipeline Assets**")
-    st.write(f"• Stage 1 Models: **{len(stage1_models)}** loaded")
+    st.write(f"• Stage 1 Models: **{len(stage1_models) + (1 if has_vqc else 0)}** available")
     st.write("• Stage 2 Classifier: **Active (4-Class RF)**")
     st.write(f"• Test Pool: **{len(df_test):,}** NSL-KDD packets")
 
     if st.button("Clear Session Log", use_container_width=True):
         st.session_state.event_log = []
         st.session_state.last_result = None
+        gc.collect()
         st.rerun()
 
 
@@ -489,10 +495,10 @@ with tab_live:
             st.session_state.play_alarm = True
         st.rerun()
 
-    # Live Auto-Stream Demo Controls (Vectorized batch inference for fast Quantum execution)
+    # Live Auto-Stream Demo Controls
     with st.expander("▶️ Live Traffic Stream Mode (Continuous Replay)", expanded=False):
         sc1, sc2 = st.columns([2, 1])
-        stream_count = sc1.slider("Number of packets to stream", 3, 15, 5)
+        stream_count = sc1.slider("Number of packets to stream", 3, 8, 5)
         if sc2.button("Start Live Stream", use_container_width=True):
             batch_indices = [pick_index_for(None) for _ in range(stream_count)]
             with st.spinner(f"Simulating {stream_count}-packet quantum stream via {selected_model}..."):
