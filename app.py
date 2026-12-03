@@ -207,7 +207,7 @@ def load_datasets():
 
 @st.cache_resource
 def train_stage2_and_full_guard():
-    """Train Stage 2 multi-class classifier + 41-feature binary guard within Streamlit's 1GB RAM limit."""
+    """Ultra-lightweight Stage 2 + 41-feature guard (<50 MB RAM footprint for Streamlit Cloud)."""
     df_train = pd.read_csv("data/KDDTrain+.txt", names=NSL_KDD_COLUMNS)
     df_train["label_clean"] = df_train["label"].astype(str).str.strip().str.lower()
     df_train["category"] = df_train["label_clean"].map(lambda x: ATTACK_CATEGORY_MAP.get(x, "Unknown"))
@@ -216,11 +216,11 @@ def train_stage2_and_full_guard():
     num_cols = [c for c in FEATURE_COLS if c not in CAT_COLS]
 
     # Full 41-feature binary detector (catches zero-day attacks lost in 4-qubit PCA compression)
-    norm_sub = df_train[df_train["category"] == "Normal"].sample(n=6000, random_state=42)
+    norm_sub = df_train[df_train["category"] == "Normal"].sample(n=4000, random_state=42)
     atk_parts = []
     for cat in ["DoS", "Probe", "R2L", "U2R"]:
         sub = df_train[df_train["category"] == cat]
-        atk_parts.append(sub.sample(n=min(len(sub), 2500), random_state=42))
+        atk_parts.append(sub.sample(n=min(len(sub), 1500), random_state=42))
     df_bin = pd.concat([norm_sub] + atk_parts, ignore_index=True)
 
     X_cat_bin = enc.fit_transform(df_bin[CAT_COLS])
@@ -228,7 +228,7 @@ def train_stage2_and_full_guard():
     y_all_bin = (df_bin["category"] != "Normal").astype(int).values
 
     full_guard_clf = RandomForestClassifier(
-        n_estimators=50, max_depth=14, class_weight="balanced", random_state=42, n_jobs=1
+        n_estimators=25, max_depth=10, min_samples_leaf=4, class_weight="balanced", random_state=42, n_jobs=1
     )
     full_guard_clf.fit(X_all_bin, y_all_bin)
 
@@ -239,11 +239,11 @@ def train_stage2_and_full_guard():
     y_all_s2 = df_attacks["category"].values
 
     stage2_clf = RandomForestClassifier(
-        n_estimators=50, max_depth=14, class_weight="balanced", random_state=42, n_jobs=1
+        n_estimators=25, max_depth=10, min_samples_leaf=4, class_weight="balanced", random_state=42, n_jobs=1
     )
     stage2_clf.fit(X_all_s2, y_all_s2)
 
-    del df_train, df_bin, df_attacks, X_all_bin, X_all_s2
+    del df_train, df_bin, df_attacks, X_all_bin, X_all_s2, X_cat_bin, X_cat_s2, norm_sub, atk_parts
     gc.collect()
     return stage2_clf, full_guard_clf, enc, num_cols
 
@@ -276,6 +276,7 @@ def explain_packet_anomalies(row: pd.Series) -> list[str]:
 stage1_models = load_stage1_models()
 df_test, X_test_proc, y_test_proc, is_aligned = load_datasets()
 stage2_clf, full_guard_clf, stage2_enc, stage2_num_cols = train_stage2_and_full_guard()
+gc.collect()
 
 if "event_log" not in st.session_state:
     st.session_state.event_log = []
