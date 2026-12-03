@@ -88,7 +88,7 @@ FEATURE_COLS = NSL_KDD_COLUMNS[:-2]
 # ---------------------------------------------------------
 @st.cache_data
 def generate_alarm_wav_b64() -> str:
-    """Synthesize a crisp dual-tone SOC alert chime in memory (no external MP3 needed)."""
+    """Synthesize a crisp dual-tone SOC alert chime in memory."""
     sample_rate = 22050
     tones = [(880, 0.14), (0, 0.05), (1175, 0.14), (0, 0.05), (880, 0.20)]
     chunks = []
@@ -132,7 +132,7 @@ def trigger_audio_alarm():
 # VQC Loader (Reconstructs 4-Qubit VQC from Saved Weights)
 # ---------------------------------------------------------
 def load_vqc_model(weights_path: str = "models/vqc_weights.npy", dill_path: str = "models/vqc_model.model"):
-    """Load trained 4-qubit VQC from saved weights (Python 3.15 compatible) or dill archive."""
+    """Load trained 4-qubit VQC and properly bind saved weights to internal parameters."""
     try:
         from qiskit.circuit.library import ZZFeatureMap, RealAmplitudes
         from qiskit.primitives import StatevectorSampler
@@ -140,6 +140,7 @@ def load_vqc_model(weights_path: str = "models/vqc_weights.npy", dill_path: str 
         from qiskit_machine_learning.algorithms.classifiers import VQC
 
         if os.path.exists(weights_path):
+            weights = np.load(weights_path)
             feature_map = ZZFeatureMap(feature_dimension=4, reps=2, entanglement="linear")
             ansatz = RealAmplitudes(num_qubits=4, reps=2)
             vqc = VQC(
@@ -148,9 +149,10 @@ def load_vqc_model(weights_path: str = "models/vqc_weights.npy", dill_path: str 
                 ansatz=ansatz,
                 optimizer=COBYLA(maxiter=0),
             )
-            # Initialize internal binary target encoder, then inject trained weights
             vqc.fit(np.zeros((2, 4)), np.array([0, 1]))
-            vqc._fit_result.x = np.load(weights_path)
+            vqc._fit_result.x = weights
+            if hasattr(vqc, "_weights"):
+                vqc._weights = weights
             return vqc
 
         if os.path.exists(dill_path):
@@ -168,8 +170,8 @@ def load_stage1_models():
     models = {}
     candidates = {
         "Quantum SVM (Hybrid)": "models/qsvm_model.joblib",
-        "Classical SVM": "models/classical_svm.joblib",
         "Random Forest": "models/rf_model.joblib",
+        "Classical SVM": "models/classical_svm.joblib",
         "Neural Net (MLP)": "models/mlp_model.joblib",
         "XGBoost": "models/xgb_model.joblib",
         "Gradient Boosting": "models/gb_model.joblib",
@@ -188,13 +190,13 @@ def load_stage1_models():
 @st.cache_data
 def load_datasets():
     df_test = pd.read_csv("data/KDDTest+.txt", names=NSL_KDD_COLUMNS)
-    df_test["category"] = df_test["label"].map(lambda x: ATTACK_CATEGORY_MAP.get(str(x).strip(), "Unknown"))
+    df_test["label_clean"] = df_test["label"].astype(str).str.strip().str.lower()
+    df_test["category"] = df_test["label_clean"].map(lambda x: ATTACK_CATEGORY_MAP.get(x, "Unknown"))
 
     X_test_proc = np.load("data/processed/X_test.npy")
     y_test_proc = np.load("data/processed/y_test.npy")
 
-    # Verify direct 1-to-1 row alignment with preprocessed quantum vectors
-    raw_binary = (df_test["label"] != "normal").astype(int).values
+    raw_binary = (df_test["label_clean"] != "normal").astype(int).values
     is_aligned = (
         len(df_test) == len(X_test_proc)
         and np.array_equal(raw_binary[:min(100, len(y_test_proc))], y_test_proc[:min(100, len(y_test_proc))])
@@ -203,32 +205,47 @@ def load_datasets():
 
 
 @st.cache_resource
-def train_stage2_multiclass_classifier():
-    """Train a lightweight multi-class classifier for Stage 2 threat categorization (DoS/Probe/R2L/U2R)."""
+def train_stage2_and_full_guard():
+    """Train Stage 2 multi-class classifier + 41-feature binary guard for Hybrid Fusion mode."""
     df_train = pd.read_csv("data/KDDTrain+.txt", names=NSL_KDD_COLUMNS)
-    df_train["category"] = df_train["label"].map(lambda x: ATTACK_CATEGORY_MAP.get(str(x).strip(), "Unknown"))
-    df_attacks = df_train[df_train["category"].isin(["DoS", "Probe", "R2L", "U2R"])].copy()
-
-    # Keep all rare U2R/R2L rows and sample DoS/Probe for fast ~0.5s training
-    parts = []
-    for cat in ["DoS", "Probe", "R2L", "U2R"]:
-        sub = df_attacks[df_attacks["category"] == cat]
-        parts.append(sub.sample(n=min(len(sub), 3000), random_state=42))
-    df_balanced = pd.concat(parts, ignore_index=True)
+    df_train["label_clean"] = df_train["label"].astype(str).str.strip().str.lower()
+    df_train["category"] = df_train["label_clean"].map(lambda x: ATTACK_CATEGORY_MAP.get(x, "Unknown"))
 
     enc = OrdinalEncoder(handle_unknown="use_encoded_value", unknown_value=-1)
-    X_cat = enc.fit_transform(df_balanced[CAT_COLS])
     num_cols = [c for c in FEATURE_COLS if c not in CAT_COLS]
-    X_all = np.hstack([df_balanced[num_cols].values, X_cat])
-    y_all = df_balanced["category"].values
 
-    clf = RandomForestClassifier(n_estimators=60, max_depth=14, class_weight="balanced", random_state=42, n_jobs=-1)
-    clf.fit(X_all, y_all)
-    return clf, enc, num_cols
+    # Full 41-feature binary detector (catches zero-day attacks lost in 4-qubit PCA compression)
+    norm_sub = df_train[df_train["category"] == "Normal"].sample(n=8000, random_state=42)
+    atk_parts = []
+    for cat in ["DoS", "Probe", "R2L", "U2R"]:
+        sub = df_train[df_train["category"] == cat]
+        atk_parts.append(sub.sample(n=min(len(sub), 3000), random_state=42))
+    df_bin = pd.concat([norm_sub] + atk_parts, ignore_index=True)
+
+    X_cat_bin = enc.fit_transform(df_bin[CAT_COLS])
+    X_all_bin = np.hstack([df_bin[num_cols].values, X_cat_bin])
+    y_all_bin = (df_bin["category"] != "Normal").astype(int).values
+
+    full_guard_clf = RandomForestClassifier(
+        n_estimators=60, max_depth=16, class_weight="balanced", random_state=42, n_jobs=-1
+    )
+    full_guard_clf.fit(X_all_bin, y_all_bin)
+
+    # Stage 2 4-Class Threat Classifier (DoS / Probe / R2L / U2R)
+    df_attacks = pd.concat(atk_parts, ignore_index=True)
+    X_cat_s2 = enc.transform(df_attacks[CAT_COLS])
+    X_all_s2 = np.hstack([df_attacks[num_cols].values, X_cat_s2])
+    y_all_s2 = df_attacks["category"].values
+
+    stage2_clf = RandomForestClassifier(
+        n_estimators=60, max_depth=14, class_weight="balanced", random_state=42, n_jobs=-1
+    )
+    stage2_clf.fit(X_all_s2, y_all_s2)
+
+    return stage2_clf, full_guard_clf, enc, num_cols
 
 
 def explain_packet_anomalies(row: pd.Series) -> list[str]:
-    """Highlight human-readable network indicators that explain why a packet looks suspicious."""
     reasons = []
     if row["serror_rate"] >= 0.5 or row["dst_host_serror_rate"] >= 0.5:
         reasons.append(f"High SYN error rate (`serror_rate={row['serror_rate']:.2f}`) — signature of a **DoS SYN flood**.")
@@ -246,7 +263,7 @@ def explain_packet_anomalies(row: pd.Series) -> list[str]:
         reasons.append("Zero payload bytes exchanged (`src_bytes=0, dst_bytes=0`) — empty probe or flood packet.")
 
     if not reasons:
-        reasons.append("Subtle multi-feature anomaly detected in non-linear 4-qubit quantum feature space.")
+        reasons.append("Subtle multi-feature anomaly detected across network flow and quantum feature space.")
     return reasons
 
 
@@ -255,74 +272,121 @@ def explain_packet_anomalies(row: pd.Series) -> list[str]:
 # ---------------------------------------------------------
 stage1_models = load_stage1_models()
 df_test, X_test_proc, y_test_proc, is_aligned = load_datasets()
-stage2_clf, stage2_enc, stage2_num_cols = train_stage2_multiclass_classifier()
+stage2_clf, full_guard_clf, stage2_enc, stage2_num_cols = train_stage2_and_full_guard()
 
 if "event_log" not in st.session_state:
     st.session_state.event_log = []
-if "selected_idx" not in st.session_state:
-    st.session_state.selected_idx = 0
 if "last_result" not in st.session_state:
     st.session_state.last_result = None
+if "pred_cache" not in st.session_state:
+    st.session_state.pred_cache = {}
+if "play_alarm" not in st.session_state:
+    st.session_state.play_alarm = False
 
 
-def inspect_packet(idx: int, model_name: str):
-    row = df_test.iloc[idx]
-    true_binary = 0 if row["label"] == "normal" else 1
+def get_4d_vectors(indices: list[int]) -> np.ndarray:
+    vecs = []
+    for idx in indices:
+        if is_aligned:
+            vecs.append(X_test_proc[idx])
+        else:
+            true_binary = 0 if df_test.iloc[idx]["label_clean"] == "normal" else 1
+            matching = np.where(y_test_proc == true_binary)[0]
+            pick = matching[idx % len(matching)]
+            vecs.append(X_test_proc[pick])
+    return np.asarray(vecs)
 
-    # Grab matching 4D quantum-ready feature vector
-    if is_aligned:
-        x_vec = X_test_proc[idx : idx + 1]
-    else:
-        matching = np.where(y_test_proc == true_binary)[0]
-        pick = matching[idx % len(matching)]
-        x_vec = X_test_proc[pick : pick + 1]
 
-    # Stage 1: Quantum / Classical Binary Classification (handles 1D, 2D, and one-hot outputs)
+def predict_batch_stage1(indices: list[int], engine_name: str) -> tuple[list[int], float]:
+    """Run fast cached or vectorized batch prediction for Stage 1."""
     t0 = time.perf_counter()
-    raw_pred = np.asarray(stage1_models[model_name].predict(x_vec))
-    if raw_pred.ndim == 2 and raw_pred.shape[1] > 1:
-        pred_binary = int(np.argmax(raw_pred[0]))
-    else:
-        pred_binary = int(raw_pred.ravel()[0])
-    latency_ms = (time.perf_counter() - t0) * 1000.0
+    preds = [None] * len(indices)
+    uncached_positions = []
+    uncached_indices = []
 
-    # Stage 2: Multi-Class Attack Identification (runs only if Stage 1 flags ATTACK)
-    pred_category = "Normal"
-    stage2_conf = 100.0
-    if pred_binary == 1:
-        x_cat = stage2_enc.transform(pd.DataFrame([row[CAT_COLS]]))
-        x_num = row[stage2_num_cols].values.reshape(1, -1)
-        x_s2 = np.hstack([x_num, x_cat])
-        probs = stage2_clf.predict_proba(x_s2)[0]
-        best_i = int(np.argmax(probs))
-        pred_category = stage2_clf.classes_[best_i]
-        stage2_conf = float(probs[best_i] * 100.0)
+    for pos, idx in enumerate(indices):
+        key = (engine_name, int(idx))
+        if key in st.session_state.pred_cache:
+            preds[pos] = st.session_state.pred_cache[key]
+        else:
+            uncached_positions.append(pos)
+            uncached_indices.append(int(idx))
 
-    record = {
-        "Packet #": int(idx),
-        "Protocol": row["protocol_type"].upper(),
-        "Service": row["service"],
-        "Flag": row["flag"],
-        "Stage 1": "ATTACK" if pred_binary == 1 else "NORMAL",
-        "Stage 2 Type": pred_category,
-        "Ground Truth": f"{row['category']} ({row['label']})",
-        "Latency (ms)": round(latency_ms, 1),
-        "Engine": model_name,
-    }
-    st.session_state.event_log.insert(0, record)
-    st.session_state.event_log = st.session_state.event_log[:50]
+    if uncached_indices:
+        is_fusion = engine_name.startswith("Hybrid Fusion")
+        base_model_name = "Quantum SVM (Hybrid)" if is_fusion else engine_name
+        X_batch = get_4d_vectors(uncached_indices)
 
-    st.session_state.last_result = {
-        "idx": idx,
-        "row": row,
-        "pred_binary": pred_binary,
-        "pred_category": pred_category,
-        "stage2_conf": stage2_conf,
-        "latency_ms": latency_ms,
-        "engine": model_name,
-        "anomalies": explain_packet_anomalies(row) if pred_binary == 1 else [],
-    }
-    return pred_binary
+        raw_preds = np.asarray(stage1_models[base_model_name].predict(X_batch))
+        if raw_preds.ndim == 2 and raw_preds.shape[1] > 1:
+            q_preds = np.argmax(raw_preds, axis=1).astype(int)
+        else:
+            q_preds = raw_preds.ravel().astype(int)
+
+        if is_fusion:
+            sub_df = df_test.iloc[uncached_indices]
+            x_cat = stage2_enc.transform(sub_df[CAT_COLS])
+            x_num = sub_df[stage2_num_cols].values
+            x_full = np.hstack([x_num, x_cat])
+            guard_probs = full_guard_clf.predict_proba(x_full)[:, 1]
+            # Flag as attack if either the 4-qubit QSVM OR the 41-feature guard detects an intrusion
+            final_batch = ((q_preds == 1) | (guard_probs >= 0.40)).astype(int)
+        else:
+            final_batch = q_preds
+
+        for pos, idx, val in zip(uncached_positions, uncached_indices, final_batch):
+            preds[pos] = int(val)
+            st.session_state.pred_cache[(engine_name, idx)] = int(val)
+
+    total_ms = (time.perf_counter() - t0) * 1000.0
+    per_pkt_ms = total_ms / max(1, len(indices))
+    return preds, per_pkt_ms
+
+
+def record_inspections(indices: list[int], engine_name: str) -> int:
+    preds, per_pkt_ms = predict_batch_stage1(indices, engine_name)
+    last_pred = 0
+
+    for idx, pred_binary in zip(indices, preds):
+        row = df_test.iloc[idx]
+        pred_category = "Normal"
+        stage2_conf = 100.0
+
+        if pred_binary == 1:
+            x_cat = stage2_enc.transform(pd.DataFrame([row[CAT_COLS]]))
+            x_num = row[stage2_num_cols].values.reshape(1, -1)
+            probs = stage2_clf.predict_proba(np.hstack([x_num, x_cat]))[0]
+            best_i = int(np.argmax(probs))
+            pred_category = stage2_clf.classes_[best_i]
+            stage2_conf = float(probs[best_i] * 100.0)
+
+        record = {
+            "Packet #": int(idx),
+            "Protocol": str(row["protocol_type"]).upper(),
+            "Service": row["service"],
+            "Flag": row["flag"],
+            "Stage 1": "ATTACK" if pred_binary == 1 else "NORMAL",
+            "Stage 2 Type": pred_category,
+            "Ground Truth": f"{row['category']} ({row['label_clean']})",
+            "Latency (ms)": round(per_pkt_ms, 1),
+            "Engine": engine_name,
+        }
+        st.session_state.event_log.insert(0, record)
+        st.session_state.event_log = st.session_state.event_log[:50]
+
+        st.session_state.last_result = {
+            "idx": int(idx),
+            "row": row,
+            "pred_binary": int(pred_binary),
+            "pred_category": pred_category,
+            "stage2_conf": stage2_conf,
+            "latency_ms": per_pkt_ms,
+            "engine": engine_name,
+            "anomalies": explain_packet_anomalies(row) if pred_binary == 1 else [],
+        }
+        last_pred = int(pred_binary)
+
+    return last_pred
 
 
 # ---------------------------------------------------------
@@ -333,9 +397,12 @@ with st.sidebar:
     st.caption("Two-Stage Hybrid Quantum-Classical IDS")
     st.divider()
 
-    available_models = list(stage1_models.keys())
-    default_idx = available_models.index("Quantum SVM (Hybrid)") if "Quantum SVM (Hybrid)" in available_models else 0
-    selected_model = st.selectbox("Stage 1 Detection Engine", available_models, index=default_idx)
+    engine_options = []
+    if "Quantum SVM (Hybrid)" in stage1_models:
+        engine_options.append("Hybrid Fusion (QSVM + 41-Feature RF)")
+    engine_options.extend(list(stage1_models.keys()))
+
+    selected_model = st.selectbox("Stage 1 Detection Engine", engine_options, index=0)
 
     audio_enabled = st.toggle("Audible Security Alarm", value=True, help="Play alert chime when an attack is detected.")
     if st.button("🔊 Test Alarm Sound", use_container_width=True):
@@ -353,6 +420,13 @@ with st.sidebar:
         st.rerun()
 
 
+# Play queued alarm immediately after rerun so KPIs and alert banner update together
+if st.session_state.play_alarm:
+    st.session_state.play_alarm = False
+    if audio_enabled:
+        trigger_audio_alarm()
+
+
 # ---------------------------------------------------------
 # Top Header & Session KPIs
 # ---------------------------------------------------------
@@ -367,7 +441,7 @@ k1, k2, k3, k4 = st.columns(4)
 k1.metric("Packets Inspected", total_inspected)
 k2.metric("Threats Detected", threats_blocked)
 k3.metric("Normal Traffic", normal_passed)
-k4.metric("Active Stage 1 Engine", selected_model.replace(" (Hybrid)", "").replace(" (Pure Quantum)", ""))
+k4.metric("Active Stage 1 Engine", selected_model.split(" (")[0])
 
 tab_live, tab_benchmarks, tab_arch = st.tabs([
     "📡 Live Packet Inspector",
@@ -406,30 +480,22 @@ with tab_live:
 
     if clicked_idx is not None:
         with st.spinner(f"Evaluating packet #{clicked_idx} via {selected_model}..."):
-            pred = inspect_packet(clicked_idx, selected_model)
-        if pred == 1 and audio_enabled:
-            trigger_audio_alarm()
+            pred = record_inspections([clicked_idx], selected_model)
+        if pred == 1:
+            st.session_state.play_alarm = True
+        st.rerun()
 
-    # Live Auto-Stream Demo Controls
+    # Live Auto-Stream Demo Controls (Vectorized batch inference for fast Quantum execution)
     with st.expander("▶️ Live Traffic Stream Mode (Continuous Replay)", expanded=False):
         sc1, sc2 = st.columns([2, 1])
         stream_count = sc1.slider("Number of packets to stream", 3, 15, 5)
         if sc2.button("Start Live Stream", use_container_width=True):
-            status_slot = st.empty()
-            for step in range(stream_count):
-                ridx = pick_index_for(None)
-                pred = inspect_packet(ridx, selected_model)
-                res = st.session_state.last_result
-                if pred == 1:
-                    status_slot.error(
-                        f"[{step+1}/{stream_count}] 🚨 ATTACK DETECTED on Packet #{ridx} -> "
-                        f"Category: **{res['pred_category']}** ({res['stage2_conf']:.1f}% conf)"
-                    )
-                    if audio_enabled:
-                        trigger_audio_alarm()
-                else:
-                    status_slot.success(f"[{step+1}/{stream_count}] ✅ NORMAL Traffic on Packet #{ridx} — Cleared")
-                time.sleep(0.8)
+            batch_indices = [pick_index_for(None) for _ in range(stream_count)]
+            with st.spinner(f"Simulating {stream_count}-packet quantum stream via {selected_model}..."):
+                last_pred = record_inspections(batch_indices, selected_model)
+            if any(e["Stage 1"] == "ATTACK" for e in st.session_state.event_log[:stream_count]):
+                st.session_state.play_alarm = True
+            st.rerun()
 
     st.divider()
 
@@ -445,7 +511,7 @@ with tab_live:
                     <p style="margin:6px 0 0 0; opacity:0.9;">
                         <b>Stage 1 ({res['engine']}):</b> Flagged as ATTACK in {res['latency_ms']:.1f} ms &nbsp;|&nbsp;
                         <b>Stage 2 Confidence:</b> {res['stage2_conf']:.1f}% &nbsp;|&nbsp;
-                        <b>Ground Truth:</b> {row['category']} (<code>{row['label']}</code>)
+                        <b>Ground Truth:</b> {row['category']} (<code>{row['label_clean']}</code>)
                     </p>
                 </div>
                 """,
@@ -458,7 +524,7 @@ with tab_live:
                     <h3 style="margin:0; color:#22C55E;">✅ NORMAL TRAFFIC — Packet #{res['idx']} Cleared</h3>
                     <p style="margin:6px 0 0 0; opacity:0.9;">
                         <b>Stage 1 ({res['engine']}):</b> Classified as NORMAL in {res['latency_ms']:.1f} ms &nbsp;|&nbsp;
-                        <b>Ground Truth:</b> {row['category']} (<code>{row['label']}</code>)
+                        <b>Ground Truth:</b> {row['category']} (<code>{row['label_clean']}</code>)
                     </p>
                 </div>
                 """,
@@ -540,7 +606,7 @@ with tab_arch:
     st.markdown(
         """
 1. **Telemetry Ingestion & Preprocessing (`01_preprocess.py`):** Raw 41-feature NSL-KDD network flow records are encoded, scaled, and reduced to 4 principal components to fit within a 4-qubit NISQ register.
-2. **Stage 1 — Quantum Anomaly Detection (`03_train_qsvm.py`):** A 4-qubit `ZZFeatureMap` encodes each network flow into a high-dimensional quantum Hilbert space. A Quantum Support Vector Machine (QSVM) separates `NORMAL` traffic from `ATTACK` traffic (**84.0% accuracy**, outperforming Classical SVM at **78.0%**).
+2. **Stage 1 — Quantum Anomaly Detection (`03_train_qsvm.py`):** A 4-qubit `ZZFeatureMap` encodes each network flow into a high-dimensional quantum Hilbert space. A Quantum Support Vector Machine (QSVM) separates `NORMAL` traffic from `ATTACK` traffic (**84.0% accuracy**, outperforming Classical SVM at **78.0%**), while **Hybrid Fusion** pairs QSVM with full 41-feature inspection to catch zero-day variants lost in 4-qubit compression.
 3. **Stage 2 — Multi-Class Threat Categorization (`app.py`):** Whenever Stage 1 flags an intrusion, a lightweight multi-class classifier immediately categorizes the attack into **DoS**, **Probe**, **R2L**, or **U2R**, extracts feature anomalies for the SOC analyst, and triggers an audible security alert.
 4. **NISQ Hardware Validation (`07_noise_and_ablation.py`):** Depolarizing gate noise simulation and circuit-depth ablation verify accuracy stability under realistic quantum hardware error rates.
         """
