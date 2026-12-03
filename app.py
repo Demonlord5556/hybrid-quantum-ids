@@ -76,7 +76,7 @@ ATTACK_CATEGORY_MAP = {
     "sendmail": "R2L", "named": "R2L", "snmpgetattack": "R2L", "snmpguess": "R2L",
     "xlock": "R2L", "xsnoop": "R2L", "httptunnel": "R2L",
     # U2R
-    "buffer_overflow": "U2R", "loadmodule": "U2R", "perl": "R2L" if False else "U2R",
+    "buffer_overflow": "U2R", "loadmodule": "U2R", "perl": "U2R",
     "rootkit": "U2R", "ps": "U2R", "sqlattack": "U2R", "xterm": "U2R",
 }
 
@@ -180,40 +180,52 @@ def load_qsvm_compact():
     if not os.path.exists(path):
         return None
 
-    from qiskit.quantum_info import Statevector
-
     qsvc = joblib.load(path)
     qk = getattr(qsvc, "quantum_kernel", None) or getattr(qsvc, "_quantum_kernel", None)
     fm = getattr(qk, "feature_map", None)
-    fit_X = getattr(qsvc, "_fit_X", None)
+    fit_X = getattr(qsvc, "_BaseLibSVM__X", None)
+    if fit_X is None:
+        fit_X = getattr(qsvc, "_fit_X", None)
     support_idx = getattr(qsvc, "support_", None)
 
-    sv_vectors = fit_X[support_idx]
-    sv_states = np.array(
-        [Statevector.from_instruction(fm.assign_parameters(x.tolist())).data for x in sv_vectors],
-        dtype=np.complex128,
-    )
-    dual_coef = np.array(qsvc.dual_coef_[0], dtype=np.float64, copy=True)
-    intercept = float(qsvc.intercept_[0])
-    classes = np.array(qsvc.classes_, copy=True)
+    if fit_X is not None and support_idx is not None and fm is not None:
+        from qiskit.quantum_info import Statevector
 
-    # Verify exact match with pure-NumPy evaluator so Qiskit circuit objects can be deleted
-    use_numpy = bool(np.allclose(zz_feature_map_4q_numpy(sv_vectors[0]), sv_states[0], atol=1e-6))
-    kept_fm = None if use_numpy else fm
+        sv_vectors = np.asarray(fit_X)[support_idx]
+        sv_states = np.array(
+            [Statevector.from_instruction(fm.assign_parameters(x.tolist())).data for x in sv_vectors],
+            dtype=np.complex128,
+        )
+        dual_coef = np.array(qsvc.dual_coef_[0], dtype=np.float64, copy=True)
+        intercept = float(qsvc.intercept_[0])
+        classes = np.array(qsvc.classes_, copy=True)
 
-    del qsvc, qk, fit_X, support_idx, sv_vectors
+        use_numpy = bool(np.allclose(zz_feature_map_4q_numpy(sv_vectors[0]), sv_states[0], atol=1e-6))
+        kept_fm = None if use_numpy else fm
+
+        del qsvc, qk, fit_X, support_idx, sv_vectors
+        gc.collect()
+        return {
+            "use_compact": True,
+            "sv_states": sv_states,
+            "dual_coef": dual_coef,
+            "intercept": intercept,
+            "classes": classes,
+            "use_numpy": use_numpy,
+            "fm": kept_fm,
+        }
+
+    # Safe fallback if QSVC was saved without raw training vectors
+    if qk is not None and hasattr(qk, "max_circuits_per_job"):
+        qk.max_circuits_per_job = 16
     gc.collect()
-    return {
-        "sv_states": sv_states,
-        "dual_coef": dual_coef,
-        "intercept": intercept,
-        "classes": classes,
-        "use_numpy": use_numpy,
-        "fm": kept_fm,
-    }
+    return {"use_compact": False, "qsvc": qsvc}
 
 
 def predict_qsvm_compact(qsvm_pack: dict, X_batch: np.ndarray) -> np.ndarray:
+    if not qsvm_pack.get("use_compact", False):
+        return np.asarray(qsvm_pack["qsvc"].predict(X_batch))
+
     if qsvm_pack["use_numpy"]:
         batch_states = np.array([zz_feature_map_4q_numpy(x) for x in X_batch], dtype=np.complex128)
     else:
