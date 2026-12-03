@@ -76,12 +76,25 @@ ATTACK_CATEGORY_MAP = {
     "sendmail": "R2L", "named": "R2L", "snmpgetattack": "R2L", "snmpguess": "R2L",
     "xlock": "R2L", "xsnoop": "R2L", "httptunnel": "R2L",
     # U2R
-    "buffer_overflow": "U2R", "loadmodule": "U2R", "perl": "U2R", "rootkit": "U2R",
-    "ps": "U2R", "sqlattack": "U2R", "xterm": "U2R",
+    "buffer_overflow": "U2R", "loadmodule": "U2R", "perl": "R2L" if False else "U2R",
+    "rootkit": "U2R", "ps": "U2R", "sqlattack": "U2R", "xterm": "U2R",
 }
 
 CAT_COLS = ["protocol_type", "service", "flag"]
 FEATURE_COLS = NSL_KDD_COLUMNS[:-2]
+NUM_COLS = [c for c in FEATURE_COLS if c not in CAT_COLS]
+
+
+def get_ram_usage_mb() -> float | None:
+    """Read current container RSS memory on Linux (Streamlit Cloud)."""
+    try:
+        with open("/proc/self/status", "r") as f:
+            for line in f:
+                if line.startswith("VmRSS:"):
+                    return int(line.split()[1]) / 1024.0
+    except Exception:
+        return None
+    return None
 
 
 # ---------------------------------------------------------
@@ -130,57 +143,113 @@ def trigger_audio_alarm():
 
 
 # ---------------------------------------------------------
-# Low-RAM QSVM Quantum Kernel Evaluator & Lazy VQC Loader
+# Zero-Leak Pure-NumPy Quantum Kernel & Lazy Model Loaders
 # ---------------------------------------------------------
+_BASIS_4Q = np.arange(16, dtype=np.int32)
+_BITS_4Q = np.array([(_BASIS_4Q >> q) & 1 for q in range(4)], dtype=np.float64)
+_XOR_01 = (_BITS_4Q[0] != _BITS_4Q[1]).astype(np.float64)
+_XOR_12 = (_BITS_4Q[1] != _BITS_4Q[2]).astype(np.float64)
+_XOR_23 = (_BITS_4Q[2] != _BITS_4Q[3]).astype(np.float64)
+_H1 = np.array([[1.0, 1.0], [1.0, -1.0]], dtype=np.complex128) / np.sqrt(2.0)
+_H4 = np.kron(np.kron(_H1, _H1), np.kron(_H1, _H1))
+
+
+def zz_feature_map_4q_numpy(x: np.ndarray) -> np.ndarray:
+    """Exact 4-qubit ZZFeatureMap(reps=2, entanglement='linear') statevector in pure NumPy."""
+    phi = (
+        2.0 * x[0] * _BITS_4Q[0]
+        + 2.0 * x[1] * _BITS_4Q[1]
+        + 2.0 * x[2] * _BITS_4Q[2]
+        + 2.0 * x[3] * _BITS_4Q[3]
+        + 2.0 * (np.pi - x[0]) * (np.pi - x[1]) * _XOR_01
+        + 2.0 * (np.pi - x[1]) * (np.pi - x[2]) * _XOR_12
+        + 2.0 * (np.pi - x[2]) * (np.pi - x[3]) * _XOR_23
+    )
+    phase = np.exp(1j * phi)
+    state = np.zeros(16, dtype=np.complex128)
+    state[0] = 1.0
+    for _ in range(2):
+        state = (_H4 @ state) * phase
+    return state
+
+
 @st.cache_resource
-def build_qsvm_statevector_cache(_qsvc):
-    """Precompute 4-qubit ZZFeatureMap statevectors for support vectors only (<100 KB RAM)."""
-    try:
-        from qiskit.quantum_info import Statevector
-
-        qk = getattr(_qsvc, "quantum_kernel", None) or getattr(_qsvc, "_quantum_kernel", None)
-        fm = getattr(qk, "feature_map", None)
-        fit_X = getattr(_qsvc, "_fit_X", None)
-        support_idx = getattr(_qsvc, "support_", None)
-
-        if fm is None or fit_X is None or support_idx is None:
-            return None
-
-        sv_vectors = fit_X[support_idx]
-        sv_states = np.array(
-            [Statevector.from_instruction(fm.assign_parameters(x.tolist())).data for x in sv_vectors],
-            dtype=np.complex128,
-        )
-        gc.collect()
-        return fm, sv_states
-    except Exception:
+def load_qsvm_compact():
+    """Extract QSVM statevectors + weights once, then free the heavy Qiskit QSVC object."""
+    path = "models/qsvm_model.joblib"
+    if not os.path.exists(path):
         return None
 
+    from qiskit.quantum_info import Statevector
 
-def predict_qsvm_low_ram(qsvc, X_batch: np.ndarray) -> np.ndarray:
-    """Evaluate exact 4-qubit quantum fidelity kernel without batch-circuit RAM spikes."""
-    cache = build_qsvm_statevector_cache(qsvc)
-    if cache is not None:
+    qsvc = joblib.load(path)
+    qk = getattr(qsvc, "quantum_kernel", None) or getattr(qsvc, "_quantum_kernel", None)
+    fm = getattr(qk, "feature_map", None)
+    fit_X = getattr(qsvc, "_fit_X", None)
+    support_idx = getattr(qsvc, "support_", None)
+
+    sv_vectors = fit_X[support_idx]
+    sv_states = np.array(
+        [Statevector.from_instruction(fm.assign_parameters(x.tolist())).data for x in sv_vectors],
+        dtype=np.complex128,
+    )
+    dual_coef = np.array(qsvc.dual_coef_[0], dtype=np.float64, copy=True)
+    intercept = float(qsvc.intercept_[0])
+    classes = np.array(qsvc.classes_, copy=True)
+
+    # Verify exact match with pure-NumPy evaluator so Qiskit circuit objects can be deleted
+    use_numpy = bool(np.allclose(zz_feature_map_4q_numpy(sv_vectors[0]), sv_states[0], atol=1e-6))
+    kept_fm = None if use_numpy else fm
+
+    del qsvc, qk, fit_X, support_idx, sv_vectors
+    gc.collect()
+    return {
+        "sv_states": sv_states,
+        "dual_coef": dual_coef,
+        "intercept": intercept,
+        "classes": classes,
+        "use_numpy": use_numpy,
+        "fm": kept_fm,
+    }
+
+
+def predict_qsvm_compact(qsvm_pack: dict, X_batch: np.ndarray) -> np.ndarray:
+    if qsvm_pack["use_numpy"]:
+        batch_states = np.array([zz_feature_map_4q_numpy(x) for x in X_batch], dtype=np.complex128)
+    else:
         from qiskit.quantum_info import Statevector
 
-        fm, sv_states = cache
+        fm = qsvm_pack["fm"]
         batch_states = np.array(
             [Statevector.from_instruction(fm.assign_parameters(x.tolist())).data for x in X_batch],
             dtype=np.complex128,
         )
-        kernel_sub = np.abs(batch_states @ sv_states.conj().T) ** 2
-        decisions = kernel_sub @ qsvc.dual_coef_[0] + qsvc.intercept_[0]
-        return np.array([qsvc.classes_[int(d > 0)] for d in decisions], dtype=int)
 
-    qk = getattr(qsvc, "quantum_kernel", None) or getattr(qsvc, "_quantum_kernel", None)
-    if qk is not None and hasattr(qk, "max_circuits_per_job"):
-        qk.max_circuits_per_job = 16
-    return np.asarray(qsvc.predict(X_batch))
+    kernel_sub = np.abs(batch_states @ qsvm_pack["sv_states"].conj().T) ** 2
+    decisions = kernel_sub @ qsvm_pack["dual_coef"] + qsvm_pack["intercept"]
+    return np.array([qsvm_pack["classes"][int(d > 0)] for d in decisions], dtype=int)
+
+
+@st.cache_resource
+def load_classical_model_on_demand(model_name: str):
+    paths = {
+        "Random Forest": "models/rf_model.joblib",
+        "Classical SVM": "models/classical_svm.joblib",
+        "Neural Net (MLP)": "models/mlp_model.joblib",
+        "XGBoost": "models/xgb_model.joblib",
+        "Gradient Boosting": "models/gb_model.joblib",
+    }
+    path = paths.get(model_name)
+    if path and os.path.exists(path):
+        clf = joblib.load(path)
+        gc.collect()
+        return clf
+    return None
 
 
 @st.cache_resource
 def get_vqc_model(weights_path: str = "models/vqc_weights.npy", dill_path: str = "models/vqc_model.model"):
-    """Load trained 4-qubit VQC only on demand to save startup RAM."""
+    """Load trained 4-qubit VQC only if user selects VQC in dropdown."""
     try:
         from qiskit.circuit.library import ZZFeatureMap, RealAmplitudes
         from qiskit.primitives import StatevectorSampler
@@ -212,32 +281,15 @@ def get_vqc_model(weights_path: str = "models/vqc_weights.npy", dill_path: str =
 
 
 # ---------------------------------------------------------
-# Cached Loaders: Stage 1 Models, Data & Stage 2 Classifier
+# Cached Loaders: Dataset & Stage 2 Classifier
 # ---------------------------------------------------------
 @st.cache_resource
-def load_stage1_models():
-    models = {}
-    candidates = {
-        "Quantum SVM (Hybrid)": "models/qsvm_model.joblib",
-        "Random Forest": "models/rf_model.joblib",
-        "Classical SVM": "models/classical_svm.joblib",
-        "Neural Net (MLP)": "models/mlp_model.joblib",
-        "XGBoost": "models/xgb_model.joblib",
-        "Gradient Boosting": "models/gb_model.joblib",
-    }
-    for name, path in candidates.items():
-        if os.path.exists(path):
-            models[name] = joblib.load(path)
-    if "Quantum SVM (Hybrid)" in models:
-        build_qsvm_statevector_cache(models["Quantum SVM (Hybrid)"])
-    gc.collect()
-    return models
-
-
-@st.cache_resource
 def load_datasets():
-    """Share a single read-only dataset instance across sessions to prevent copy spikes."""
-    df_test = pd.read_csv("data/KDDTest+.txt", names=NSL_KDD_COLUMNS)
+    """Share a single compact dataset instance in RAM."""
+    use_cols = FEATURE_COLS + ["label"]
+    df_test = pd.read_csv("data/KDDTest+.txt", names=NSL_KDD_COLUMNS, usecols=use_cols)
+    for col in NUM_COLS:
+        df_test[col] = df_test[col].astype(np.float32)
     df_test["label_clean"] = df_test["label"].astype(str).str.strip().str.lower()
     df_test["category"] = df_test["label_clean"].map(lambda x: ATTACK_CATEGORY_MAP.get(x, "Unknown"))
 
@@ -255,46 +307,46 @@ def load_datasets():
 
 @st.cache_resource
 def train_stage2_and_full_guard():
-    """Ultra-lightweight Stage 2 + 41-feature guard (<35 MB RAM footprint)."""
-    df_train = pd.read_csv("data/KDDTrain+.txt", names=NSL_KDD_COLUMNS, nrows=35000)
+    """Ultra-lightweight Stage 2 + 41-feature guard (<20 MB peak RAM)."""
+    use_cols = FEATURE_COLS + ["label"]
+    df_train = pd.read_csv("data/KDDTrain+.txt", names=NSL_KDD_COLUMNS, usecols=use_cols, nrows=18000)
     df_train["label_clean"] = df_train["label"].astype(str).str.strip().str.lower()
     df_train["category"] = df_train["label_clean"].map(lambda x: ATTACK_CATEGORY_MAP.get(x, "Unknown"))
 
     enc = OrdinalEncoder(handle_unknown="use_encoded_value", unknown_value=-1)
-    num_cols = [c for c in FEATURE_COLS if c not in CAT_COLS]
 
     norm_sub = df_train[df_train["category"] == "Normal"].sample(
-        n=min(3500, (df_train["category"] == "Normal").sum()), random_state=42
+        n=min(2500, (df_train["category"] == "Normal").sum()), random_state=42
     )
     atk_parts = []
     for cat in ["DoS", "Probe", "R2L", "U2R"]:
         sub = df_train[df_train["category"] == cat]
         if len(sub) > 0:
-            atk_parts.append(sub.sample(n=min(len(sub), 1200), random_state=42))
+            atk_parts.append(sub.sample(n=min(len(sub), 1000), random_state=42))
     df_bin = pd.concat([norm_sub] + atk_parts, ignore_index=True)
 
     X_cat_bin = enc.fit_transform(df_bin[CAT_COLS])
-    X_all_bin = np.hstack([df_bin[num_cols].values, X_cat_bin]).astype(np.float32)
+    X_all_bin = np.hstack([df_bin[NUM_COLS].values, X_cat_bin]).astype(np.float32)
     y_all_bin = (df_bin["category"] != "Normal").astype(int).values
 
     full_guard_clf = RandomForestClassifier(
-        n_estimators=20, max_depth=10, min_samples_leaf=4, class_weight="balanced", random_state=42, n_jobs=1
+        n_estimators=18, max_depth=10, min_samples_leaf=4, class_weight="balanced", random_state=42, n_jobs=1
     )
     full_guard_clf.fit(X_all_bin, y_all_bin)
 
     df_attacks = pd.concat(atk_parts, ignore_index=True)
     X_cat_s2 = enc.transform(df_attacks[CAT_COLS])
-    X_all_s2 = np.hstack([df_attacks[num_cols].values, X_cat_s2]).astype(np.float32)
+    X_all_s2 = np.hstack([df_attacks[NUM_COLS].values, X_cat_s2]).astype(np.float32)
     y_all_s2 = df_attacks["category"].values
 
     stage2_clf = RandomForestClassifier(
-        n_estimators=20, max_depth=10, min_samples_leaf=4, class_weight="balanced", random_state=42, n_jobs=1
+        n_estimators=18, max_depth=10, min_samples_leaf=4, class_weight="balanced", random_state=42, n_jobs=1
     )
     stage2_clf.fit(X_all_s2, y_all_s2)
 
     del df_train, df_bin, df_attacks, X_all_bin, X_all_s2, X_cat_bin, X_cat_s2, norm_sub, atk_parts
     gc.collect()
-    return stage2_clf, full_guard_clf, enc, num_cols
+    return stage2_clf, full_guard_clf, enc
 
 
 def explain_packet_anomalies(row: pd.Series) -> list[str]:
@@ -322,9 +374,9 @@ def explain_packet_anomalies(row: pd.Series) -> list[str]:
 # ---------------------------------------------------------
 # Initialize App State & Resources
 # ---------------------------------------------------------
-stage1_models = load_stage1_models()
+qsvm_pack = load_qsvm_compact()
 df_test, X_test_proc, y_test_proc, is_aligned = load_datasets()
-stage2_clf, full_guard_clf, stage2_enc, stage2_num_cols = train_stage2_and_full_guard()
+stage2_clf, full_guard_clf, stage2_enc = train_stage2_and_full_guard()
 gc.collect()
 
 if "event_log" not in st.session_state:
@@ -351,7 +403,7 @@ def get_4d_vectors(indices: list[int]) -> np.ndarray:
 
 
 def predict_batch_stage1(indices: list[int], engine_name: str) -> tuple[list[int], float]:
-    """Run fast cached or low-RAM quantum/classical batch prediction for Stage 1."""
+    """Run zero-leak quantum/classical batch prediction for Stage 1."""
     t0 = time.perf_counter()
     preds = [None] * len(indices)
     uncached_positions = []
@@ -371,11 +423,12 @@ def predict_batch_stage1(indices: list[int], engine_name: str) -> tuple[list[int
         X_batch = get_4d_vectors(uncached_indices)
 
         if base_model_name == "Quantum SVM (Hybrid)":
-            raw_preds = predict_qsvm_low_ram(stage1_models[base_model_name], X_batch)
+            raw_preds = predict_qsvm_compact(qsvm_pack, X_batch)
         elif base_model_name == "VQC (Pure Quantum)":
             raw_preds = np.asarray(get_vqc_model().predict(X_batch))
         else:
-            raw_preds = np.asarray(stage1_models[base_model_name].predict(X_batch))
+            clf = load_classical_model_on_demand(base_model_name)
+            raw_preds = np.asarray(clf.predict(X_batch))
 
         if raw_preds.ndim == 2 and raw_preds.shape[1] > 1:
             q_preds = np.argmax(raw_preds, axis=1).astype(int)
@@ -385,7 +438,7 @@ def predict_batch_stage1(indices: list[int], engine_name: str) -> tuple[list[int
         if is_fusion:
             sub_df = df_test.iloc[uncached_indices]
             x_cat = stage2_enc.transform(sub_df[CAT_COLS])
-            x_num = sub_df[stage2_num_cols].values
+            x_num = sub_df[NUM_COLS].values
             x_full = np.hstack([x_num, x_cat]).astype(np.float32)
             guard_probs = full_guard_clf.predict_proba(x_full)[:, 1]
             final_batch = ((q_preds == 1) | (guard_probs >= 0.40)).astype(int)
@@ -414,7 +467,7 @@ def record_inspections(indices: list[int], engine_name: str) -> int:
 
         if pred_binary == 1:
             x_cat = stage2_enc.transform(pd.DataFrame([row[CAT_COLS]]))
-            x_num = row[stage2_num_cols].values.reshape(1, -1)
+            x_num = row[NUM_COLS].values.reshape(1, -1)
             probs = stage2_clf.predict_proba(np.hstack([x_num, x_cat]).astype(np.float32))[0]
             best_i = int(np.argmax(probs))
             pred_category = stage2_clf.classes_[best_i]
@@ -423,8 +476,8 @@ def record_inspections(indices: list[int], engine_name: str) -> int:
         record = {
             "Packet #": int(idx),
             "Protocol": str(row["protocol_type"]).upper(),
-            "Service": row["service"],
-            "Flag": row["flag"],
+            "Service": str(row["service"]),
+            "Flag": str(row["flag"]),
             "Stage 1": "ATTACK" if pred_binary == 1 else "NORMAL",
             "Stage 2 Type": pred_category,
             "Ground Truth": f"{row['category']} ({row['label_clean']})",
@@ -432,16 +485,31 @@ def record_inspections(indices: list[int], engine_name: str) -> int:
             "Engine": engine_name,
         }
         st.session_state.event_log.insert(0, record)
-        st.session_state.event_log = st.session_state.event_log[:50]
+        st.session_state.event_log = st.session_state.event_log[:30]
 
         st.session_state.last_result = {
             "idx": int(idx),
-            "row": row,
             "pred_binary": int(pred_binary),
             "pred_category": pred_category,
             "stage2_conf": stage2_conf,
             "latency_ms": per_pkt_ms,
             "engine": engine_name,
+            "category": str(row["category"]),
+            "label_clean": str(row["label_clean"]),
+            "telemetry": {
+                "Protocol": str(row["protocol_type"]).upper(),
+                "Service": str(row["service"]),
+                "TCP Flag": str(row["flag"]),
+                "Duration (s)": f"{float(row['duration']):.0f}",
+                "Source Bytes": f"{int(row['src_bytes']):,}",
+                "Destination Bytes": f"{int(row['dst_bytes']):,}",
+                "Connections (2s)": f"{int(row['count'])}",
+                "SYN Error Rate": f"{float(row['serror_rate']):.2f}",
+                "Diff Service Rate": f"{float(row['diff_srv_rate']):.2f}",
+                "Failed Logins": f"{int(row['num_failed_logins'])}",
+                "Logged In": "Yes" if row["logged_in"] == 1 else "No",
+                "Root Shell": "Yes" if row["root_shell"] == 1 else "No",
+            },
             "anomalies": explain_packet_anomalies(row) if pred_binary == 1 else [],
         }
         last_pred = int(pred_binary)
@@ -452,6 +520,14 @@ def record_inspections(indices: list[int], engine_name: str) -> int:
 # ---------------------------------------------------------
 # Sidebar Controls
 # ---------------------------------------------------------
+classical_files = {
+    "Random Forest": "models/rf_model.joblib",
+    "Classical SVM": "models/classical_svm.joblib",
+    "Neural Net (MLP)": "models/mlp_model.joblib",
+    "XGBoost": "models/xgb_model.joblib",
+    "Gradient Boosting": "models/gb_model.joblib",
+}
+available_classical = [name for name, p in classical_files.items() if os.path.exists(p)]
 has_vqc = os.path.exists("models/vqc_weights.npy") or os.path.exists("models/vqc_model.model")
 
 with st.sidebar:
@@ -460,9 +536,10 @@ with st.sidebar:
     st.divider()
 
     engine_options = []
-    if "Quantum SVM (Hybrid)" in stage1_models:
+    if qsvm_pack is not None:
         engine_options.append("Hybrid Fusion (QSVM + 41-Feature RF)")
-    engine_options.extend(list(stage1_models.keys()))
+        engine_options.append("Quantum SVM (Hybrid)")
+    engine_options.extend(available_classical)
     if has_vqc:
         engine_options.append("VQC (Pure Quantum)")
 
@@ -474,9 +551,14 @@ with st.sidebar:
 
     st.divider()
     st.markdown("**Loaded Pipeline Assets**")
-    st.write(f"• Stage 1 Models: **{len(stage1_models) + (1 if has_vqc else 0)}** available")
+    total_models = (1 if qsvm_pack is not None else 0) + len(available_classical) + (1 if has_vqc else 0)
+    st.write(f"• Stage 1 Models: **{total_models}** available")
     st.write("• Stage 2 Classifier: **Active (4-Class RF)**")
     st.write(f"• Test Pool: **{len(df_test):,}** NSL-KDD packets")
+
+    ram_mb = get_ram_usage_mb()
+    if ram_mb is not None:
+        st.caption(f"Container Memory: **{ram_mb:.0f} MB / 1024 MB**")
 
     if st.button("Clear Session Log", use_container_width=True):
         st.session_state.event_log = []
@@ -567,7 +649,6 @@ with tab_live:
     # Display Latest Inspection Result
     res = st.session_state.last_result
     if res is not None:
-        row = res["row"]
         if res["pred_binary"] == 1:
             st.markdown(
                 f"""
@@ -576,7 +657,7 @@ with tab_live:
                     <p style="margin:6px 0 0 0; opacity:0.9;">
                         <b>Stage 1 ({res['engine']}):</b> Flagged as ATTACK in {res['latency_ms']:.1f} ms &nbsp;|&nbsp;
                         <b>Stage 2 Confidence:</b> {res['stage2_conf']:.1f}% &nbsp;|&nbsp;
-                        <b>Ground Truth:</b> {row['category']} (<code>{row['label_clean']}</code>)
+                        <b>Ground Truth:</b> {res['category']} (<code>{res['label_clean']}</code>)
                     </p>
                 </div>
                 """,
@@ -589,7 +670,7 @@ with tab_live:
                     <h3 style="margin:0; color:#22C55E;">✅ NORMAL TRAFFIC — Packet #{res['idx']} Cleared</h3>
                     <p style="margin:6px 0 0 0; opacity:0.9;">
                         <b>Stage 1 ({res['engine']}):</b> Classified as NORMAL in {res['latency_ms']:.1f} ms &nbsp;|&nbsp;
-                        <b>Ground Truth:</b> {row['category']} (<code>{row['label_clean']}</code>)
+                        <b>Ground Truth:</b> {res['category']} (<code>{res['label_clean']}</code>)
                     </p>
                 </div>
                 """,
@@ -602,19 +683,8 @@ with tab_live:
             st.markdown(f"**Packet #{res['idx']} Header & Flow Telemetry**")
             packet_view = pd.DataFrame(
                 {
-                    "Feature": [
-                        "Protocol", "Service", "TCP Flag", "Duration (s)",
-                        "Source Bytes", "Destination Bytes", "Connections (2s)",
-                        "SYN Error Rate", "Diff Service Rate", "Failed Logins",
-                        "Logged In", "Root Shell",
-                    ],
-                    "Observed Value": [
-                        str(row["protocol_type"]).upper(), str(row["service"]), str(row["flag"]),
-                        f"{row['duration']}", f"{int(row['src_bytes']):,}", f"{int(row['dst_bytes']):,}",
-                        f"{int(row['count'])}", f"{row['serror_rate']:.2f}", f"{row['diff_srv_rate']:.2f}",
-                        f"{int(row['num_failed_logins'])}", "Yes" if row["logged_in"] == 1 else "No",
-                        "Yes" if row["root_shell"] == 1 else "No",
-                    ],
+                    "Feature": list(res["telemetry"].keys()),
+                    "Observed Value": list(res["telemetry"].values()),
                 }
             )
             st.dataframe(packet_view, hide_index=True, use_container_width=True)
