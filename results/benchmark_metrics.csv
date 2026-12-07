@@ -1,7 +1,7 @@
 Model,Type,Accuracy (%),Precision,Recall,F1-Score,Train Time (s)
-Neural Net (MLP),Classical,86.0,0.8659,0.86,0.8598,0.6049
-Random Forest,Classical,84.0,0.8499,0.84,0.8395,0.2159
+Neural Net (MLP),Classical,86.0,0.8659,0.86,0.8598,0.2324
+Random Forest,Classical,84.0,0.8499,0.84,0.8395,0.0851
 Quantum SVM (Hybrid),Quantum,84.0,0.862,0.84,0.8385,45.0
-Gradient Boosting,Classical,82.0,0.8346,0.82,0.8189,0.2062
+Gradient Boosting,Classical,82.0,0.8346,0.82,0.8189,0.0546
 Classical SVM,Classical,78.0,0.824,0.78,0.7743,0.01
-VQC (Pure Quantum),Quantum,60.0,0.6553,0.6,0.5715,70.0261
+VQC (Pure Quantum),Quantum,52.0,0.5289,0.52,0.5106,75.9603

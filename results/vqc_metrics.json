@@ -1,17 +1,17 @@
 {
-    "accuracy": 60.0,
-    "precision": 0.6553,
-    "recall": 0.6,
-    "f1_score": 0.5715,
+    "accuracy": 52.0,
+    "precision": 0.5289,
+    "recall": 0.52,
+    "f1_score": 0.5106,
     "confusion_matrix": [
         [
-            21,
-            3
+            16,
+            8
         ],
         [
-            17,
-            9
+            16,
+            10
         ]
     ],
-    "train_time": 70.0261
+    "train_time": 75.9603
 }
