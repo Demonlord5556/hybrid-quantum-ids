@@ -753,7 +753,7 @@ with tab_arch:
     st.markdown(
         """
 1. **Telemetry Ingestion & Preprocessing (`01_preprocess.py`):** Raw 41-feature NSL-KDD network flow records are encoded, scaled, and reduced to 4 principal components to fit within a 4-qubit NISQ register.
-2. **Stage 1 — Quantum Anomaly Detection (`03_train_qsvm.py`):** A 4-qubit `ZZFeatureMap` encodes each network flow into a high-dimensional quantum Hilbert space. A Quantum Support Vector Machine (QSVM) separates `NORMAL` traffic from `ATTACK` traffic (**84.0% accuracy**, outperforming Classical SVM at **78.0%**), while **Hybrid Fusion** pairs QSVM with full 41-feature inspection to catch zero-day variants lost in 4-qubit compression.
+2. **Stage 1 — Quantum Anomaly Detection (`03_train_qsvm.py`):** A 4-qubit `ZZFeatureMap` encodes each network flow into a high-dimensional quantum Hilbert space. A Quantum Support Vector Machine (QSVM) separates `NORMAL` traffic from `ATTACK` traffic (**84.0% accuracy**, outperforming Classical SVM at **73.0%**), while **Hybrid Fusion** pairs QSVM with full 41-feature inspection to catch zero-day variants lost in 4-qubit compression.
 3. **Stage 2 — Multi-Class Threat Categorization (`app.py`):** Whenever Stage 1 flags an intrusion, a lightweight multi-class classifier immediately categorizes the attack into **DoS**, **Probe**, **R2L**, or **U2R**, extracts feature anomalies for the SOC analyst, and triggers an audible security alert.
 4. **NISQ Hardware Validation (`07_noise_and_ablation.py`):** Depolarizing gate noise simulation and circuit-depth ablation verify accuracy stability under realistic quantum hardware error rates.
         """
